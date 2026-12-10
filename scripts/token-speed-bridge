@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""token-speed-bridge — streams live token counts into the Token Speed Monitor
+floating mac app (TCP 127.0.0.1:47653).
+
+Usage:
+  token-speed-bridge claude "your prompt"        # via the claude CLI (stream-json)
+  token-speed-bridge ollama <model> "prompt"     # via the Ollama HTTP API
+  token-speed-bridge ollama "" "prompt"          # model defaults to the server's default
+
+The app shows the provider and model name reported by the stream, plus live tok/s.
+Token counts are estimated from streamed text while generation is in flight
+(~4 chars/token) and corrected to the provider's exact usage totals when they
+arrive, so the final total is accurate.
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import urllib.request
+
+APP_PORT = 47653
+CHARS_PER_TOKEN = 4.0
+
+
+def est_tokens(text: str) -> int:
+    return max(1, int(len(text) / CHARS_PER_TOKEN))
+
+
+class Monitor:
+    """Sends the bridge line protocol to the monitor app; no-ops if it isn't running."""
+
+    def __init__(self, port: int = APP_PORT, retries: float = 3.0):
+        self.sock = None
+        self.sent = 0.0  # total token deltas we have sent (estimates + corrections)
+        deadline = __import__("time").time() + retries
+        while __import__("time").time() < deadline:
+            try:
+                self.sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+                return
+            except OSError:
+                __import__("time").sleep(0.25)
+        print("monitor app not running — results will only print here", file=sys.stderr)
+
+    def send(self, line: str):
+        if not self.sock:
+            return
+        try:
+            self.sock.sendall((line + "\n").encode())
+        except OSError:
+            self.sock = None
+
+    def model(self, provider: str, model: str):
+        self.send(f"#model\t{provider}\t{model}")
+
+    def tokens(self, n: float):
+        self.sent += n
+        self.send(f"{n:g}")
+
+    def correct_to(self, accurate_total: float):
+        """Adjust the running total so it equals the provider's exact usage figure."""
+        delta = accurate_total - self.sent
+        if abs(delta) > 1e-9:
+            self.tokens(delta)
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+
+def keychain_oauth_token() -> str | None:
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if out.returncode != 0:
+            return None
+        return json.loads(out.stdout)["claudeAiOauth"]["accessToken"]
+    except (OSError, KeyError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        return os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
+
+
+def run_claude(prompt: str, mon: Monitor, model_flag: str | None):
+    cmd = ["claude", "-p", prompt, "--output-format", "stream-json",
+           "--include-partial-messages", "--verbose"]
+    if model_flag:
+        cmd += ["--model", model_flag]
+    env = os.environ.copy()
+    token = keychain_oauth_token()
+    if token:
+        env["ANTHROPIC_AUTH_TOKEN"] = token
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, env=env)
+    model_reported = False
+    accurate = 0.0  # exact cumulative output tokens confirmed by the API
+
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        t = obj.get("type")
+        if t == "stream_event":
+            ev = obj.get("event", {})
+            et = ev.get("type")
+            if et == "message_start" and not model_reported:
+                name = ev.get("message", {}).get("model")
+                if name:
+                    mon.model("claude", name)
+                    model_reported = True
+            elif et == "content_block_delta":
+                delta = ev.get("delta", {})
+                chunk = delta.get("text") or delta.get("partial_json") or ""
+                if chunk:
+                    mon.tokens(est_tokens(chunk))
+            elif et == "message_delta":
+                usage = ev.get("usage", {})
+                msg_out = usage.get("output_tokens")
+                if isinstance(msg_out, int):
+                    # exact figure for the message that just finished
+                    accurate += msg_out
+                    mon.correct_to(accurate)
+        elif t == "assistant":
+            # assembled message: use only for the model name — its usage duplicates
+            # the message_delta stream event for the same message
+            msg = obj.get("message", {})
+            name = msg.get("model")
+            if name and name != "<synthetic>" and not model_reported:
+                mon.model("claude", name)
+                model_reported = True
+        elif t == "result":
+            usage = obj.get("usage") or {}
+            total = usage.get("output_tokens")
+            if isinstance(total, int):
+                mon.correct_to(total)
+            model_usage = obj.get("modelUsage") or {}
+            if not model_reported and model_usage:
+                mon.model("claude", next(iter(model_usage)))
+
+    proc.wait()
+    if proc.returncode != 0:
+        print(f"claude exited with {proc.returncode}", file=sys.stderr)
+
+
+def run_ollama(model: str, prompt: str, mon: Monitor):
+    if not model:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=5) as r:
+                model = json.load(r)["models"][0]["name"]
+        except Exception:
+            sys.exit("no model given and could not detect one from the Ollama server")
+
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "think": False,
+    }).encode()
+    req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+
+    model_reported = False
+    full_text = []
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        for raw in resp:
+            raw = raw.strip()
+            if not raw:
+                continue
+            obj = json.loads(raw)
+            if not model_reported:
+                name = obj.get("model")
+                if name:
+                    mon.model("ollama", name)
+                    model_reported = True
+            msg = obj.get("message") or {}
+            content = msg.get("content") or ""
+            if content:
+                full_text.append(content)
+                mon.tokens(est_tokens(content))
+            if obj.get("done"):
+                eval_count = obj.get("eval_count")
+                if isinstance(eval_count, int):
+                    mon.correct_to(eval_count)
+
+    print("".join(full_text), file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("provider", choices=["claude", "ollama"])
+    ap.add_argument("args", nargs="*", help="prompt (claude) or <model> <prompt> (ollama)")
+    ap.add_argument("--port", type=int, default=APP_PORT)
+    ap.add_argument("--model", help="model flag for claude")
+    args = ap.parse_args()
+
+    mon = Monitor(port=args.port)
+    try:
+        if args.provider == "claude":
+            prompt = " ".join(args.args) or "Write a short haiku about compilers."
+            run_claude(prompt, mon, args.model)
+        else:
+            if len(args.args) >= 2:
+                model, prompt = args.args[0], " ".join(args.args[1:])
+            elif len(args.args) == 1:
+                model, prompt = "", args.args[0]
+            else:
+                model, prompt = "", "Write a short haiku about compilers."
+            run_ollama(model, prompt, mon)
+    finally:
+        mon.close()
+
+
+if __name__ == "__main__":
+    main()

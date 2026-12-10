@@ -1,0 +1,54 @@
+# Token Speed Monitor
+
+A floating mac app (Rust + egui) that watches live LLM generation and shows
+**tokens per second in real time**, as a small water-bubble orb or an expanded
+glass panel. Works with any provider that streams token counts into its local
+pipe — **Ollama** and **Claude** bridges ship in `scripts/`.
+
+![orb](docs/orb.png)
+
+## Use it
+
+Open `dist/Token Speed Monitor.app` (double-click, or
+`open "dist/Token Speed Monitor.app"`). The orb floats always-on-top:
+
+- **click the orb** → expand to the full panel (rate, sparkline, totals, controls)
+- **▶ / ❚❚** pause & resume the clock, **↺** reset, **◉** collapse to orb, **×** quit
+- drag the panel body to move it; the orb stays tiny so it never hides other apps
+
+## Feed it live token counts
+
+The app listens on `127.0.0.1:47653`. The bridge streams one line protocol:
+
+```
+#model\t<provider>\t<model>   -> what to show in the panel
+<number>                      -> token delta (negative numbers correct the total)
+```
+
+Run a bridge next to whatever you are generating:
+
+```sh
+# via the Claude CLI (headless stream-json, auth from the keychain)
+./scripts/token-speed-bridge claude "your prompt here"
+
+# via a local Ollama server
+./scripts/token-speed-bridge ollama robit/qwen4-35b-a3b-obliterated:latest "your prompt"
+./scripts/token-speed-bridge ollama "" "your prompt"   # server default model
+```
+
+Token counts are estimated from streamed text (~4 chars/token) while generation
+is in flight and corrected to the provider's exact usage totals when they
+arrive, so the final number is exact.
+
+## Dev / build
+
+```sh
+cargo build --release          # the app itself
+scripts/build-app.sh           # rebuild + assemble dist/Token Speed Monitor.app
+cargo run -- --simulate        # fake token stream, for UI work
+cargo run -- --panel           # start expanded
+```
+
+The UI is painted manually with `egui::Painter` (no egui widgets): egui's
+row layout adds large phantom spacing in frameless transparent windows, so
+every pixel — orb, sparkline, icons — is drawn with explicit coordinates.
