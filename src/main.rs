@@ -1,12 +1,64 @@
 use eframe::egui;
-use std::io::{BufRead, BufReader};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Fixed localhost port the provider bridges (scripts/token-speed-bridge) connect to.
 const PIPE_PORT: u16 = 47653;
+
+// ---------------------------------------------------------------------------
+// macOS global cursor position via CoreGraphics.
+//
+// winit delivers mouseDown/mouseUp to our frameless window but never any
+// mouse-move events, so egui's pointer position can't drive a drag. Polling
+// the global cursor through CGEventCreate(NULL) + CGEventGetLocation works
+// from a plain Rust binary — verified against the system cursor position.
+#[cfg(target_os = "macos")]
+mod macos_cursor {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *const c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// Current global cursor position in points (top-left origin), or None.
+    pub fn position() -> Option<(f64, f64)> {
+        unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            if ev.is_null() {
+                return None;
+            }
+            let p = CGEventGetLocation(ev);
+            CFRelease(ev);
+            Some((p.x, p.y))
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod macos_cursor {
+    pub fn position() -> Option<(f64, f64)> {
+        None
+    }
+}
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(120, 225, 165);
 const GLASS: egui::Color32 = egui::Color32::from_rgba_premultiplied(16, 16, 22, 218);
@@ -43,6 +95,9 @@ struct TokenSpeedApp {
     model: Option<String>,
     rx: Option<mpsc::Receiver<Msg>>,
     expanded: bool,
+    press: Option<(egui::Vec2, egui::Vec2)>,
+    dragging: bool,
+    release_click: bool,
 }
 
 impl Default for TokenSpeedApp {
@@ -61,6 +116,9 @@ impl Default for TokenSpeedApp {
             model: None,
             rx: None,
             expanded: false,
+            press: None,
+            dragging: false,
+            release_click: false,
         }
     }
 }
@@ -80,7 +138,8 @@ impl TokenSpeedApp {
         match source {
             Source::Pipe => {
                 let (tx, rx) = mpsc::channel::<Msg>();
-                start_pipe_listener(tx);
+                start_pipe_listener(tx.clone());
+                start_live_watchers(tx);
                 self.rx = Some(rx);
             }
             Source::Simulate => {
@@ -153,6 +212,205 @@ fn handle_bridge_connection(stream: TcpStream, tx: mpsc::Sender<Msg>) {
             break;
         }
     }
+}
+
+/// A byte-offset file tailer: returns only the lines written since the last poll.
+struct Tailer {
+    path: PathBuf,
+    offset: u64,
+    pending: String,
+}
+
+impl Tailer {
+    /// Starts at the end of the file — live activity from now on, no history.
+    fn new(path: PathBuf) -> Self {
+        let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Self { path, offset, pending: String::new() }
+    }
+
+    fn poll_lines(&mut self) -> Vec<String> {
+        let Ok(meta) = std::fs::metadata(&self.path) else { return Vec::new() };
+        let len = meta.len();
+        if len < self.offset {
+            self.offset = 0; // truncated or rotated
+        }
+        if len == self.offset {
+            return Vec::new();
+        }
+        let Ok(mut f) = std::fs::File::open(&self.path) else { return Vec::new() };
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        self.offset = len;
+        let mut chunk = String::from_utf8_lossy(&buf).into_owned();
+        chunk.insert_str(0, &self.pending);
+        // Hold back a partial trailing line until its newline shows up.
+        self.pending = match chunk.rfind('\n') {
+            Some(i) => chunk[i + 1..].to_string(),
+            None => chunk.clone(),
+        };
+        chunk.truncate(chunk.len().saturating_sub(self.pending.len()));
+        chunk.lines().map(str::to_string).collect()
+    }
+}
+
+fn extract_int(s: &str, marker: &str) -> Option<i64> {
+    let rest = s.get(s.find(marker)? + marker.len()..)?;
+    // skip separators like "=" plus spaces, then take the digits
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit() && *c != '-')
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+fn extract_str(s: &str, marker: &str) -> Option<String> {
+    let rest = s.get(s.find(marker)? + marker.len()..)?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// First loaded model name from the Ollama server API (raw HTTP, no deps).
+fn ollama_loaded_model() -> Option<String> {
+    let mut stream = TcpStream::connect("127.0.0.1:11434").ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(400))).ok();
+    stream.set_write_timeout(Some(Duration::from_millis(400))).ok();
+    stream
+        .write_all(b"GET /api/ps HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    extract_str(&String::from_utf8_lossy(&buf), "\"name\":\"")
+}
+
+/// The most recently modified *.jsonl transcript under ~/.claude/projects.
+fn newest_transcript(projects: &std::path::Path) -> Option<PathBuf> {
+    fn walk(dir: &std::path::Path, depth: usize, best: &mut Option<(std::time::SystemTime, PathBuf)>) {
+        let depth = depth + 1;
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 4 {
+                    walk(&path, depth, best);
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let Ok(m) = entry.metadata() else { continue };
+                let Ok(modified) = m.modified() else { continue };
+                if best.as_ref().map_or(true, |(t, _)| modified > *t) {
+                    *best = Some((modified, path));
+                }
+            }
+        }
+    }
+    let mut best = None;
+    walk(projects, 0, &mut best);
+    best.map(|(_, p)| p)
+}
+
+/// Watches the live local model activity so the orb counts tokens with no
+/// bridge running: Ollama's server log (per-task generated-token counters) and
+/// the newest Claude Code session transcript (per-message usage totals).
+fn start_live_watchers(tx: mpsc::Sender<Msg>) {
+    thread::spawn(move || {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+        let ollama_log = home.join(".ollama/logs/server.log");
+        let projects = home.join(".claude/projects");
+
+        let mut ollama: Option<Tailer> = None;
+        let mut last_n_gen: HashMap<u64, i64> = HashMap::new();
+        let mut ollama_model: Option<String> = None;
+        let mut transcript: Option<Tailer> = None;
+        let mut transcript_path: Option<PathBuf> = None;
+        let mut seen_ids: std::collections::HashSet<String> = Default::default();
+        let mut last_model_label: Option<String> = None;
+        let mut scan_at = Instant::now() - Duration::from_secs(2);
+
+        loop {
+            // --- Ollama: "slot print_timing: ... task N | n_gen = M ..." ---
+            if ollama_log.exists() && ollama.as_ref().map_or(true, |t| t.path != ollama_log) {
+                ollama = Some(Tailer::new(ollama_log.clone()));
+            }
+            if let Some(t) = ollama.as_mut() {
+                for line in t.poll_lines() {
+                    if !line.contains("n_gen") {
+                        continue;
+                    }
+                    let task = line
+                        .split("task ")
+                        .nth(1)
+                        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let n_gen = extract_int(&line, "n_gen =");
+                    if let (Some(task), Some(n)) = (task, n_gen) {
+                        let prev = last_n_gen.get(&task).copied().unwrap_or(0);
+                        last_n_gen.insert(task, n);
+                        if n > prev && tx.send(Msg::Tokens((n - prev) as f64)).is_err() {
+                            return;
+                        }
+                        if ollama_model.is_none() {
+                            ollama_model = ollama_loaded_model();
+                            if let Some(m) = &ollama_model {
+                                let _ = tx.send(Msg::Model("ollama".into(), m.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Claude Code: newest session transcript, per-message usage ---
+            if scan_at.elapsed() >= Duration::from_millis(1500) {
+                scan_at = Instant::now();
+                let newest = newest_transcript(&projects);
+                if newest != transcript_path {
+                    transcript_path = newest.clone();
+                    transcript = newest.map(Tailer::new);
+                }
+            }
+            if let Some(t) = transcript.as_mut() {
+                let mut sum = 0i64;
+                let mut model: Option<String> = None;
+                for line in t.poll_lines() {
+                    if !line.contains("\"type\":\"assistant\"") {
+                        continue;
+                    }
+                    let out = extract_int(&line, "\"output_tokens\":");
+                    let id = extract_str(&line, "\"id\":\"");
+                    if out.is_none_or(|n| n <= 0) {
+                        continue;
+                    }
+                    // One API response can be split across several transcript
+                    // lines that repeat the same usage — count it once.
+                    if let Some(id) = id {
+                        if !seen_ids.insert(id) {
+                            continue;
+                        }
+                        if seen_ids.len() > 10_000 {
+                            seen_ids.clear();
+                        }
+                    }
+                    sum += out.unwrap_or(0);
+                    model = extract_str(&line, "\"model\":\"");
+                }
+                if sum > 0 && tx.send(Msg::Tokens(sum as f64)).is_err() {
+                    return;
+                }
+                if let Some(m) = model {
+                    if last_model_label.as_deref() != Some(m.as_str()) {
+                        last_model_label = Some(m.clone());
+                        let _ = tx.send(Msg::Model("claude".into(), m));
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
 }
 
 fn fake_tokens(i: u64) -> i64 {
@@ -363,7 +621,7 @@ fn paint_panel(p: &egui::Painter, r: egui::Rect, app: &TokenSpeedApp, hover: Opt
     // provider · model on the right, right-aligned
     let label = match (&app.provider, &app.model) {
         (Some(pr), Some(m)) => format!("{} · {}", pr, ellipsize(m, 24)),
-        _ => "waiting for bridge…".to_string(),
+        _ => "watching for activity…".to_string(),
     };
     p.text(
         egui::pos2(r.max.x - 22.0, r.min.y + 26.0),
@@ -410,6 +668,12 @@ fn paint_panel(p: &egui::Painter, r: egui::Rect, app: &TokenSpeedApp, hover: Opt
 }
 
 impl eframe::App for TokenSpeedApp {
+    /// eframe's default clear color is a translucent dark gray, which paints a
+    /// square behind the orb; a fully transparent clear lets the desktop show through.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut got_msg = false;
         if let Some(rx) = &self.rx {
@@ -458,6 +722,44 @@ impl eframe::App for TokenSpeedApp {
         }
 
         let hover = ctx.input(|i| i.pointer.hover_pos());
+        let down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        // Gesture classification: winit delivers no mouse-move events to this
+        // frameless window, so movement is tracked by polling the *global*
+        // cursor position through CoreGraphics while winit's press/release
+        // edges bracket the gesture. Both anchors are top-left-origin points,
+        // so (cursor_now - cursor_press) is the screen-space movement.
+        if down {
+            match self.press {
+                None => {
+                    self.press = macos_cursor::position()
+                        .zip(ctx.input(|i| i.viewport().outer_rect))
+                        .map(|(c, o)| (egui::vec2(c.0 as f32, c.1 as f32), o.min.to_vec2()));
+                    self.dragging = false;
+                }
+                Some(p0) => {
+                    if let Some(c) = macos_cursor::position() {
+                        let d = egui::vec2(c.0 as f32 - p0.0.x, c.1 as f32 - p0.0.y);
+                        if d.length() > 4.0 {
+                            self.dragging = true;
+                        }
+                        if self.dragging {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                egui::pos2(p0.1.x + d.x, p0.1.y + d.y),
+                            ));
+                        }
+                    }
+                    // Keep frames coming while pressed — the clock loop only
+                    // repaints while running, and a paused app would freeze
+                    // mid-drag.
+                    ctx.request_repaint();
+                }
+            }
+        } else if self.press.take().is_some() {
+            // release edge: a moved gesture was already consumed, a still
+            // press counts as a click
+            self.release_click = !self.dragging;
+            self.dragging = false;
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -476,8 +778,9 @@ impl eframe::App for TokenSpeedApp {
                     if hot {
                         paint_close_badge(&painter, badge);
                     }
-                    if ui.interact(r, egui::Id::new("orb_body"), egui::Sense::click()).clicked() {
-                        if hover.map_or(false, |h| badge.contains(h)) {
+                    if self.release_click && hover.map_or(false, |h| r.contains(h)) {
+                        self.release_click = false;
+                        if badge.contains(hover.unwrap()) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         } else {
                             self.expanded = true;
@@ -493,11 +796,9 @@ impl eframe::App for TokenSpeedApp {
                     let btn_reset = egui::Rect::from_center_size(egui::pos2(r.max.x - 94.0, cy), egui::vec2(26.0, 26.0));
                     let btn_pause = egui::Rect::from_center_size(egui::pos2(r.max.x - 128.0, cy), egui::vec2(26.0, 26.0));
 
-                    // drag anywhere on the panel body (everything above the icon row)
-                    let drag = egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.max.y - 44.0));
-                    if ui.interact(drag, egui::Id::new("panel_drag"), egui::Sense::drag()).dragged() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
+                    // dragging anywhere on the panel body is handled by the raw
+                    // pointer gesture above; the icon row keeps its own click senses
+                    self.release_click = false;
                     if ui.interact(btn_pause, egui::Id::new("btn_pause"), egui::Sense::click()).clicked() {
                         self.running = !self.running;
                         self.last_tick = if self.running { Some(Instant::now()) } else { None };
@@ -514,10 +815,12 @@ impl eframe::App for TokenSpeedApp {
                     }
                 }
             });
+
     }
 }
 
 fn main() -> eframe::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = std::env::args().collect();
     let source = if args.iter().any(|a| a == "--simulate") {
         Source::Simulate

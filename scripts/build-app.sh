@@ -26,7 +26,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key>        <string>token-speed-monitor</string>
     <key>CFBundleIconFile</key>          <string>icon</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
-    <key>LSUIElement</key>               <true/>
     <key>NSHighResolutionCapable</key>  <true/>
 </dict>
 </plist>

@@ -13,10 +13,22 @@ Open `dist/Token Speed Monitor.app` (double-click, or
 `open "dist/Token Speed Monitor.app"`). The orb floats always-on-top:
 
 - **click the orb** → expand to the full panel (rate, sparkline, totals, controls)
+- **drag the orb** (or the panel body) to move the window anywhere
 - **▶ / ❚❚** pause & resume the clock, **↺** reset, **◉** collapse to orb, **×** quit
-- drag the panel body to move it; the orb stays tiny so it never hides other apps
+- want it on another desktop (Space)? right-click its **Dock icon → Options →
+  Assign To → All Desktops** (or a specific one) — the orb stays always-on-top there
 
-## Feed it live token counts
+## Live token counts — no setup needed
+
+Out of the box the app watches your machine itself:
+
+- **Ollama** — tails `~/.ollama/logs/server.log` and counts generated tokens
+  from the server's own per-task counters (model name from the local API)
+- **Claude Code** — tails the newest session transcript under
+  `~/.claude/projects/` and counts per-message output tokens
+
+So the orb lights up whenever either is generating, with no bridge running.
+The bridge below is for other/custom providers:
 
 The app listens on `127.0.0.1:47653`. The bridge streams one line protocol:
 
